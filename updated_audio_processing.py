@@ -12,6 +12,8 @@ from dotenv import load_dotenv
 import re
 import subprocess
 import json
+from typing import Optional
+import logging
 
 # Load environment variables
 load_dotenv()
@@ -42,37 +44,51 @@ UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 def extract_transcription_and_categories(response_text):
-    """Extract transcription and categories from JSON-embedded text."""
+    """Extract transcription and categories from JSON-embedded text, handling both single objects and lists."""
     try:
-        # Clean up and parse the transcription and categories
-        cleaned_text = response_text.strip()
+        # Remove Markdown code blocks (json and )
+        cleaned_text = response_text.replace("json", "").replace("", "").strip()
         
-        # Assuming the response text from Gemini is already formatted correctly
-        parsed_json = json.loads(cleaned_text)  # Parse the cleaned text
+        # Parse the cleaned text as JSON
+        parsed_json = json.loads(cleaned_text)
 
-        transcription = parsed_json.get("transcription", "").strip()
-        categories = parsed_json.get("categories", [])
-        
-        # Clean categories to avoid unexpected words
-        cleaned_categories = [
-            {
-                "topic": category.get("topic", "").strip(),
-                "sentiment": category.get("sentiment", "").strip(),
-                "tag": category.get("tag", "").strip()
-            }
-            for category in categories
-        ]
-
-        return transcription, cleaned_categories
+        # If parsed_json is a list, process each item; if it's a dict, treat it as a single item
+        if isinstance(parsed_json, list):
+            transcriptions = []
+            for item in parsed_json:
+                transcription = item.get("transcription", "").strip()
+                categories = item.get("categories", [])
+                cleaned_categories = [
+                    {
+                        "topic": category.get("topic", "").strip(),
+                        "sentiment": category.get("sentiment", "").strip(),
+                        "tag": category.get("tag", "").strip()
+                    }
+                    for category in categories
+                ]
+                transcriptions.append({"text": transcription, "categories": cleaned_categories})
+            return transcriptions
+        else:
+            # Handle single object case
+            transcription = parsed_json.get("transcription", "").strip()
+            categories = parsed_json.get("categories", [])
+            cleaned_categories = [
+                {
+                    "topic": category.get("topic", "").strip(),
+                    "sentiment": category.get("sentiment", "").strip(),
+                    "tag": category.get("tag", "").strip()
+                }
+                for category in categories
+            ]
+            return [{"text": transcription, "categories": cleaned_categories}]
     except json.JSONDecodeError:
-        return response_text.strip(), []
-
+        # If parsing fails, return a single entry with raw text and empty categories
+        return [{"text": response_text.strip(), "categories": []}]
 
 def get_audio_duration(file_path):
     """Returns the duration of the audio file in seconds."""
     audio = AudioSegment.from_file(file_path)
     return len(audio) / 1000  # Convert milliseconds to seconds
-
 
 def detect_audio_and_silence_ffmpeg(file_path):
     """Detects audio and silence segments using FFmpeg."""
@@ -114,42 +130,20 @@ def detect_audio_and_silence_ffmpeg(file_path):
 
 def get_gemini_prompt():
     return """Analyze the provided audio transcript and extract relevant information. For each segment of the transcript, identify the speaker and return the transcribed text. Then, categorize the transcribed content based on the following predefined categories, using the provided structure:
-1.*Topic: The main category of the conversation. This will now be the **subtopic* in the original structure. The topic could be something like "Bathroom" or "Fuel Pump."
+1.*Topic*: The main category of the conversation (e.g., "Bathroom" or "Fuel Pump").
 2. *Sentiment: Based on the transcription, classify the sentiment as **positive, **negative, or **neutral*.
-3. *Tag*: A short description of what was said in that segment. For example, "Dirty bathroom" or "Out of order."
-
-You need to identify the *Topic* (this was originally "subtopic"), which represents the area of discussion. For example:
-- If the transcription is about "bathroom," it should be categorized under "Bathroom."
-- If it’s about "fuel pumps," it should go under "Fuel Pump."
+3. *Tag*: A short description of what was said in that segment (e.g., "Dirty bathroom" or "Out of order").
 
 Predefined Categories:
-
-* *Customer Experience*:
-    * Bathroom
-    * Fuel Pump
-* *Car Wash*:
-    * Vacuum
-    * Air Machine
-* *Cashier Engagement*:
-    * Greeting
-    * Friendly
-    * Knowledgeable
-    * Helpful
-* *Marketing & Promotion*:
-    * (No predefined subcategories)
+* *Customer Experience*: Bathroom, Fuel Pump
+* *Car Wash*: Vacuum, Air Machine
+* *Cashier Engagement*: Greeting, Friendly, Knowledgeable, Helpful
+* *Marketing & Promotion*: (No predefined subcategories)
 
 ---
 
-### Example Output:
-The output should be formatted as follows for each transcription segment:
-- *transcription*: The text of the transcription (e.g., "Speaker1: The bathroom was dirty.")
-- *categories*: An array of objects, each containing:
-    * *topic*: The main category (e.g., "Bathroom").
-    * *sentiment*: The sentiment of the transcription (either "positive", "negative", or "neutral").
-    * *tag*: A brief description of the transcribed segment (e.g., "Dirty bathroom").
-
-Here’s the expected structure for the response:
-
+### Expected Output:
+Return a JSON object for each segment:
 {
   "transcription": "Speaker1: The bathroom was dirty.",
   "categories": [
@@ -161,9 +155,9 @@ Here’s the expected structure for the response:
   ]
 }
 
-### Important Notes:
-- Make sure the sentiment is based on the overall tone of the transcription segment. For example, phrases like "could be better" would imply a negative sentiment, while "good experience" would be positive.
-- If no specific sentiment or category applies, return an empty array for *categories*.
+### Notes:
+- Sentiment should reflect the tone (e.g., "could be better" is negative, "good experience" is positive).
+- If no category applies, return an empty array for *categories*.
 """
 
 @app.post("/upload/")
@@ -190,7 +184,7 @@ async def process_audio(file: UploadFile = File(...), store_id: str = None):
         empty_block = len(silence_blocks) > 0
         recording_start_time = datetime.utcnow()
         gemini_prompt = get_gemini_prompt()
-        
+
         for start, end in audio_blocks:
             audio_segment = AudioSegment.from_file(file_path)
             start_ms, end_ms = int(start * 1000), int(end * 1000)
@@ -203,37 +197,34 @@ async def process_audio(file: UploadFile = File(...), store_id: str = None):
             response = model.generate_content([gemini_prompt, {"mime_type": "audio/wav", "data": segment_bytes.getvalue()}], stream=False)
             response.resolve()
             transcription_text = response.text.strip()
-             # Parse the JSON response
-            try:
-                cleaned_text = transcription_text.strip().strip("json").strip("")
-                parsed_json = json.loads(cleaned_text)
-                
-                transcription_data = parsed_json.get("transcription", [])
 
-                for segment_data in transcription_data:
-                     speakers = re.findall(r"(Speaker\d+):", segment_data.get("transcription",""))
-                     one_to_many_speakers.update(speakers)
-                     transcription_list.append({
-                        "start": (recording_start_time + timedelta(seconds=start)).isoformat() + "Z",
-                        "end": (recording_start_time + timedelta(seconds=end)).isoformat() + "Z",
-                         "transcription": segment_data.get("transcription",""),
-                        "categories": segment_data.get("categories",[])
-                    })
-            except json.JSONDecodeError:
-                speakers = re.findall(r"(Speaker\d+):", transcription_text)
+            # Extract transcription and categories as a list of objects
+            transcription_entries = extract_transcription_and_categories(transcription_text)
+
+            # Process each entry
+            for entry in transcription_entries:
+                transcription = entry["text"]
+                categories = entry["categories"]
+
+                # Extract speakers
+                speakers = re.findall(r"(Speaker\d+):", transcription)
                 one_to_many_speakers.update(speakers)
+
+                # Append to transcription list with timestamps
                 transcription_list.append({
                     "start": (recording_start_time + timedelta(seconds=start)).isoformat() + "Z",
                     "end": (recording_start_time + timedelta(seconds=end)).isoformat() + "Z",
-                     "transcription": transcription_text,
+                    "transcription": transcription,
+                    "categories": categories
                 })
-        
+
+        # Insert into MongoDB
         transcription_collection.insert_one({
             "store_id": store_id,
             "file_name": file_name,
             "start": recording_start_time.isoformat() + "Z",
             "end": (recording_start_time + timedelta(seconds=total_duration)).isoformat() + "Z",
-            "transcription": transcription_list,  # Store categories separately
+            "transcriptions": transcription_list,
             "empty": empty_block,
             "one_to_many": list(one_to_many_speakers),
             "silence_blocks": [
@@ -247,10 +238,10 @@ async def process_audio(file: UploadFile = File(...), store_id: str = None):
             "message": "File processed successfully",
             "store_id": store_id,
             "file_name": file_name,
-            "transcription": transcription_list, # Separate categories field in response
+            "transcriptions": transcription_list,
             "empty": empty_block,
             "one_to_many": list(one_to_many_speakers),
-             "silence_blocks": [
+            "silence_blocks": [
                 {"start": (recording_start_time + timedelta(seconds=start)).isoformat() + "Z",
                  "end": (recording_start_time + timedelta(seconds=end)).isoformat() + "Z"}
                 for start, end in silence_blocks
@@ -259,3 +250,60 @@ async def process_audio(file: UploadFile = File(...), store_id: str = None):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/get-transcriptions")
+async def get_transcriptions(
+    store_id: str,
+    file_name: str,
+    start: str,
+    end: str,
+    topic: Optional[str] = None
+):
+    logging.info(f"Received request with store_id: {store_id}, file_name: {file_name}, start: {start}, end: {end}, topic: {topic}")
+
+    pipeline = [
+        {
+            "$match": {
+                "store_id": store_id,
+                "file_name": file_name
+            }
+        },
+        {
+            "$unwind": "$transcriptions"
+        },
+        {
+            "$match": {
+                "transcriptions.start": start,
+                "transcriptions.end": end
+            }
+        }
+    ]
+
+    # Apply topic filter if provided
+    if topic:
+        pipeline.append({
+            "$match": {
+                "transcriptions.categories.topic": topic
+            }
+        })
+
+    # Project the required fields
+    pipeline.append({
+        "$project": {
+            "_id": 0,
+            "start": "$transcriptions.start",
+            "end": "$transcriptions.end",
+            "transcription": "$transcriptions.transcription",
+            "categories": "$transcriptions.categories"
+        }
+    })
+
+    # Run the aggregation pipeline
+    result = list(transcription_collection.aggregate(pipeline))
+
+    # Add metadata
+    response = {
+        "count": len(result),
+        "transcriptions": result
+    }
+
+    return response
