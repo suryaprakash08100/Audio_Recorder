@@ -14,7 +14,7 @@ import subprocess
 import json
 from typing import Optional
 import logging
-
+from dateutil.parser import parse
 # Load environment variables
 load_dotenv()
 
@@ -46,8 +46,8 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 def extract_transcription_and_categories(response_text):
     """Extract transcription and categories from JSON-embedded text, handling both single objects and lists."""
     try:
-        # Remove Markdown code blocks (json and )
-        cleaned_text = response_text.replace("json", "").replace("", "").strip()
+        # Remove Markdown code blocks (```json and ```)
+        cleaned_text = response_text.replace("```json", "").replace("```", "").strip()
         
         # Parse the cleaned text as JSON
         parsed_json = json.loads(cleaned_text)
@@ -130,15 +130,15 @@ def detect_audio_and_silence_ffmpeg(file_path):
 
 def get_gemini_prompt():
     return """Analyze the provided audio transcript and extract relevant information. For each segment of the transcript, identify the speaker and return the transcribed text. Then, categorize the transcribed content based on the following predefined categories, using the provided structure:
-1.*Topic*: The main category of the conversation (e.g., "Bathroom" or "Fuel Pump").
-2. *Sentiment: Based on the transcription, classify the sentiment as **positive, **negative, or **neutral*.
-3. *Tag*: A short description of what was said in that segment (e.g., "Dirty bathroom" or "Out of order").
+1.**Topic**: The main category of the conversation (e.g., "Bathroom" or "Fuel Pump").
+2. **Sentiment**: Based on the transcription, classify the sentiment as **positive**, **negative**, or **neutral**.
+3. **Tag**: A short description of what was said in that segment (e.g., "Dirty bathroom" or "Out of order").
 
-Predefined Categories:
-* *Customer Experience*: Bathroom, Fuel Pump
-* *Car Wash*: Vacuum, Air Machine
-* *Cashier Engagement*: Greeting, Friendly, Knowledgeable, Helpful
-* *Marketing & Promotion*: (No predefined subcategories)
+*Predefined Categories:*
+* **Customer Experience**: Bathroom, Fuel Pump
+* **Car Wash**: Vacuum, Air Machine
+* **Cashier Engagement**: Greeting, Friendly, Knowledgeable, Helpful
+* **Marketing & Promotion**: (No predefined subcategories)
 
 ---
 
@@ -157,7 +157,7 @@ Return a JSON object for each segment:
 
 ### Notes:
 - Sentiment should reflect the tone (e.g., "could be better" is negative, "good experience" is positive).
-- If no category applies, return an empty array for *categories*.
+- If no category applies, return an empty array for **categories**.
 """
 
 @app.post("/upload/")
@@ -307,3 +307,122 @@ async def get_transcriptions(
     }
 
     return response
+@app.get("/search")
+async def search_sentiment(
+    start: str = Query(..., description="Start timestamp in ISO format"),
+    end: str = Query(..., description="End timestamp in ISO format"),
+    store_id: Optional[str] = None,
+    category: Optional[str] = None
+):
+    logging.info(f"Received search request: start={start}, end={end}, store_id={store_id}, category={category}")
+    try:
+        start_dt = parse(start)
+        end_dt = parse(end)
+        time_diff = (end_dt - start_dt).days
+        logging.info(f"Time difference: {time_diff} days")
+
+        if time_diff > 15:
+            date_format = {"$dateToString": {"format": "%Y-%m-%dT00:00:00Z", "date": {"$dateFromString": {"dateString": "$transcriptions.start"}}}}
+        else:
+            date_format = {"$dateToString": {"format": "%Y-%m-%dT%H:00:00Z", "date": {"$dateFromString": {"dateString": "$transcriptions.start"}}}}
+
+        pipeline = [
+            {
+                "$match": {
+                    "transcriptions": {
+                        "$elemMatch": {
+                            "start": {"$gte": start, "$lte": end}
+                        }
+                    }
+                }
+            },
+            *([{"$match": {"store_id": store_id}}] if store_id else []),
+            {"$unwind": "$transcriptions"},
+            {
+                "$match": {
+                    "transcriptions.start": {"$gte": start, "$lte": end}
+                }
+            },
+            {"$unwind": "$transcriptions.categories"},
+            *([{"$match": {"transcriptions.categories.topic": category}}] if category else []),
+            {
+                "$group": {
+                    "_id": {
+                        "date": date_format,
+                        "sentiment": "$transcriptions.categories.sentiment"
+                    },
+                    "count": {"$sum": 1}
+                }
+            },
+            {
+                "$group": {
+                    "_id": "$_id.date",
+                    "sentiments": {
+                        "$push": {
+                            "sentiment": "$_id.sentiment",
+                            "count": "$count"
+                        }
+                    }
+                }
+            },
+            {"$sort": {"_id": 1}},
+            {
+                "$project": {
+                    "_id": 0,
+                    "date": "$_id",
+                    "positive": {
+                        "$sum": {
+                            "$map": {
+                                "input": "$sentiments",
+                                "as": "s",
+                                "in": {
+                                    "$cond": [
+                                        {"$eq": ["$$s.sentiment", "positive"]},
+                                        "$$s.count",
+                                        0
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "negative": {
+                        "$sum": {
+                            "$map": {
+                                "input": "$sentiments",
+                                "as": "s",
+                                "in": {
+                                    "$cond": [
+                                        {"$eq": ["$$s.sentiment", "negative"]},
+                                        "$$s.count",
+                                        0
+                                    ]
+                                }
+                            }
+                        }
+                    },
+                    "neutral": {
+                        "$sum": {
+                            "$map": {
+                                "input": "$sentiments",
+                                "as": "s",
+                                "in": {
+                                    "$cond": [
+                                        {"$eq": ["$$s.sentiment", "neutral"]},
+                                        "$$s.count",
+                                        0
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        ]
+
+        result = list(transcription_collection.aggregate(pipeline))
+        logging.info(f"Pipeline result: {result}")
+        return result
+
+    except Exception as e:
+        logging.error(f"Error in search_sentiment: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
