@@ -1,176 +1,3 @@
-// package main
-
-// import (
-// 	"bytes"
-// 	"encoding/binary"
-// 	"fmt"
-// 	"log"
-// 	"net/http"
-// 	"os"
-// 	"path/filepath"
-// 	"time"
-
-// 	"github.com/gordonklaus/portaudio"
-// )
-
-// const (
-// 	sampleRate      = 44100           // CD quality audio
-// 	channels        = 2               // Stereo
-// 	secondsPerClip  = 5 * 60          // 5 minutes
-// 	framesPerBuffer = 1024
-// 	endpointURL     = "http://localhost:8000/upload" // Matches your FastAPI server
-// )
-
-// type AudioRecorder struct {
-// 	stream *portaudio.Stream
-// 	buffer []int16
-// }
-
-// func NewAudioRecorder() (*AudioRecorder, error) {
-// 	err := portaudio.Initialize()
-// 	if err != nil {
-// 		return nil, fmt.Errorf("failed to initialize portaudio: %v", err)
-// 	}
-
-// 	buffer := make([]int16, framesPerBuffer*channels)
-// 	stream, err := portaudio.OpenDefaultStream(
-// 		0,              // input channels
-// 		channels,       // output channels
-// 		sampleRate,     // sample rate
-// 		framesPerBuffer,
-// 		&buffer,
-// 	)
-// 	if err != nil {
-// 		portaudio.Terminate()
-// 		return nil, fmt.Errorf("failed to open audio stream: %v", err)
-// 	}
-
-// 	return &AudioRecorder{
-// 		stream: stream,
-// 		buffer: buffer,
-// 	}, nil
-// }
-
-// func (ar *AudioRecorder) Close() {
-// 	if ar.stream != nil {
-// 		ar.stream.Close()
-// 	}
-// 	portaudio.Terminate()
-// }
-
-// func (ar *AudioRecorder) RecordClip() ([]byte, error) {
-// 	err := ar.stream.Start()
-// 	if err != nil {
-// 		return nil, fmt.Errorf("failed to start stream: %v", err)
-// 	}
-// 	defer ar.stream.Stop()
-
-// 	totalSamples := sampleRate * secondsPerClip * channels
-// 	audioData := make([]int16, 0, totalSamples)
-
-// 	for len(audioData) < totalSamples {
-// 		err = ar.stream.Read()
-// 		if err != nil {
-// 			return nil, fmt.Errorf("failed to read audio: %v", err)
-// 		}
-// 		audioData = append(audioData, ar.buffer...)
-// 	}
-
-// 	return ar.toWAV(audioData), nil
-// }
-
-// func (ar *AudioRecorder) toWAV(data []int16) []byte {
-//     buf := new(bytes.Buffer)
-
-//     sampleRate32 := int32(sampleRate)
-//     channels16 := int16(channels)
-//     bitsPerSample := int16(16)
-
-//     buf.WriteString("RIFF")
-//     binary.Write(buf, binary.LittleEndian, int32(36+len(data)*2))
-//     buf.WriteString("WAVE")
-//     buf.WriteString("fmt ")
-//     binary.Write(buf, binary.LittleEndian, int32(16))
-//     binary.Write(buf, binary.LittleEndian, int16(1))
-//     binary.Write(buf, binary.LittleEndian, channels16)
-//     binary.Write(buf, binary.LittleEndian, sampleRate32)
-// 	binary.Write(buf, binary.LittleEndian, sampleRate32*int32(channels16)*int32(bitsPerSample)/8) // Fixed line
-//     binary.Write(buf, binary.LittleEndian, int16(channels16*bitsPerSample/8))
-//     binary.Write(buf, binary.LittleEndian, bitsPerSample)
-//     buf.WriteString("data")
-//     binary.Write(buf, binary.LittleEndian, int32(len(data)*2))
-//     binary.Write(buf, binary.LittleEndian, data)
-
-//     return buf.Bytes()
-// }
-// func sendAudioClip(audioData []byte, timestamp string) error {
-// 	req, err := http.NewRequest("POST", endpointURL, bytes.NewReader(audioData))
-// 	if err != nil {
-// 		return fmt.Errorf("failed to create request: %v", err)
-// 	}
-
-// 	req.Header.Set("Content-Type", "audio/wav")
-// 	req.Header.Set("X-Timestamp", timestamp)
-
-// 	client := &http.Client{Timeout: 30 * time.Second}
-// 	resp, err := client.Do(req)
-// 	if err != nil {
-// 		return fmt.Errorf("failed to send audio: %v", err)
-// 	}
-// 	defer resp.Body.Close()
-
-// 	if resp.StatusCode != http.StatusOK {
-// 		return fmt.Errorf("server returned non-200 status: %d", resp.StatusCode)
-// 	}
-
-// 	return nil
-// }
-
-// func main() {
-// 	logDir := "logs"
-// 	if err := os.MkdirAll(logDir, 0755); err != nil {
-// 		log.Fatalf("Failed to create log directory: %v", err)
-// 	}
-
-// 	logFile := filepath.Join(logDir, "audio_recorder.log")
-// 	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-// 	if err != nil {
-// 		log.Fatalf("Failed to open log file: %v", err)
-// 	}
-// 	defer f.Close()
-// 	log.SetOutput(f)
-
-// 	recorder, err := NewAudioRecorder()
-// 	if err != nil {
-// 		log.Fatalf("Failed to initialize recorder: %v", err)
-// 	}
-// 	defer recorder.Close()
-
-// 	for {
-// 		startTime := time.Now()
-// 		timestamp := startTime.Format(time.RFC3339)
-
-// 		log.Printf("Starting recording at %s", timestamp)
-// 		audioData, err := recorder.RecordClip()
-// 		if err != nil {
-// 			log.Printf("Recording failed: %v", err)
-// 			time.Sleep(1 * time.Minute)
-// 			continue
-// 		}
-
-// 		err = sendAudioClip(audioData, timestamp)
-// 		if err != nil {
-// 			log.Printf("Failed to send audio: %v", err)
-// 			filename := fmt.Sprintf("backup_%s.wav", timestamp)
-// 			os.WriteFile(filename, audioData, 0644)
-// 		} else {
-// 			log.Printf("Successfully sent audio clip from %s", timestamp)
-// 		}
-
-// 		audioData = nil
-// 	}
-// }
-
 package main
 
 import (
@@ -182,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -193,7 +21,7 @@ const (
 	channels      = 1
 	bitsPerSample = 16
 	bufferSize    = 1024
-	recordTime    = 5 * time.Minute // Back to 5 minutes
+	recordTime    = 5 * time.Minute // 5 minutes
 )
 
 type AudioRecorder struct {
@@ -209,11 +37,9 @@ func (ar *AudioRecorder) record(buffer []int16) error {
 			return fmt.Errorf("failed to read audio: %v", err)
 		}
 
-		// Append buffer contents to ar.data
 		ar.data = append(ar.data, buffer...)
 		log.Printf("Buffer read: %d samples, total data: %d, first sample: %d", len(buffer), len(ar.data), buffer[0])
 
-		// Save when we hit the target duration
 		if len(ar.data) >= sampleRate*int(recordTime.Seconds()) {
 			log.Printf("Saving %d samples after %v", len(ar.data), recordTime)
 			dataCopy := make([]int16, len(ar.data))
@@ -230,11 +56,15 @@ func (ar *AudioRecorder) saveToFile(data []int16) {
 		return
 	}
 
-	filename := fmt.Sprintf("recordings/audio_%s.wav", time.Now().Format("20060102_150405"))
-	log.Printf("Attempting to save to %s with %d samples", filename, len(data))
-	file, err := os.Create(filename)
+	// Temporary WAV file
+	tempWav := fmt.Sprintf("recordings/temp_audio_%s.wav", time.Now().Format("20060102_150405"))
+	finalMp3 := fmt.Sprintf("recordings/audio_%s.mp3", time.Now().Format("20060102_150405"))
+
+	// Save as WAV first
+	log.Printf("Saving temp WAV to %s with %d samples", tempWav, len(data))
+	file, err := os.Create(tempWav)
 	if err != nil {
-		log.Println("Error creating file:", err)
+		log.Println("Error creating WAV file:", err)
 		return
 	}
 	defer file.Close()
@@ -250,7 +80,20 @@ func (ar *AudioRecorder) saveToFile(data []int16) {
 		}
 	}
 
-	log.Printf("Saved: %s with duration %.2f seconds", filename, float64(len(data))/sampleRate)
+	// Convert WAV to MP3 using FFmpeg
+	err = convertWavToMp3(tempWav, finalMp3)
+	if err != nil {
+		log.Println("Error converting to MP3:", err)
+		return
+	}
+
+	// Clean up temporary WAV file
+	err = os.Remove(tempWav)
+	if err != nil {
+		log.Println("Error removing temp WAV file:", err)
+	}
+
+	log.Printf("Saved: %s with duration %.2f seconds", finalMp3, float64(len(data))/sampleRate)
 }
 
 func writeWavHeader(file *os.File, dataSize uint32, sampleRate, channels, bitsPerSample int) {
@@ -273,6 +116,16 @@ func writeWavHeader(file *os.File, dataSize uint32, sampleRate, channels, bitsPe
 	binary.Write(file, binary.LittleEndian, dataSize)
 }
 
+func convertWavToMp3(wavPath, mp3Path string) error {
+	cmd := exec.Command("ffmpeg", "-i", wavPath, "-acodec", "mp3", "-ab", "192k", mp3Path)
+	cmd.Stderr = os.Stderr // Log FFmpeg errors
+	err := cmd.Run()
+	if err != nil {
+		return fmt.Errorf("ffmpeg conversion failed: %v", err)
+	}
+	return nil
+}
+
 func uploadRecordings() {
 	if _, err := os.Stat("recordings"); os.IsNotExist(err) {
 		if err := os.MkdirAll("recordings", 0755); err != nil {
@@ -290,7 +143,7 @@ func uploadRecordings() {
 		}
 
 		for _, file := range files {
-			if file.IsDir() || filepath.Ext(file.Name()) != ".wav" {
+			if file.IsDir() || filepath.Ext(file.Name()) != ".mp3" { // Changed to .mp3
 				continue
 			}
 
